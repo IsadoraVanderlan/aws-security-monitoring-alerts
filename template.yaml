@@ -1,0 +1,122 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Laboratório de Monitoramento e Alertas de Segurança (CloudTrail + CloudWatch) - Produção'
+
+Parameters:
+  EmailDeAlerta:
+    Type: String
+    Description: 'Insira o seu e-mail para receber os alertas de seguranca'
+    Default: 'seu-email@gmail.com' # Altere aqui ou digite no terminal na hora do deploy
+
+Resources:
+  # 1. Bucket S3 exclusivo para os logs do CloudTrail
+  CloudTrailBucket:
+    Type: 'AWS::S3::Bucket'
+    Properties:
+      BucketName: !Sub 'lab-security-trail-logs-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # Política do Bucket (Crucial: Permite que o serviço CloudTrail escreva os logs)
+  BucketPolicy:
+    Type: 'AWS::S3::BucketPolicy'
+    Properties:
+      Bucket: !Ref CloudTrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: 'AWSCloudTrailAclCheck'
+            Effect: 'Allow'
+            Principal:
+              Service: '://amazonaws.com'
+            Action: 's3:GetBucketAcl'
+            Resource: !Sub 'arn:aws:s3:::lab-security-trail-logs-${AWS::AccountId}'
+          - Sid: 'AWSCloudTrailWrite'
+            Effect: 'Allow'
+            Principal:
+              Service: '://amazonaws.com'
+            Action: 's3:PutObject'
+            Resource: !Sub 'arn:aws:s3:::lab-security-trail-logs-${AWS::AccountId}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': 'bucket-owner-full-control'
+
+  # 2. Log Group do CloudWatch
+  SecurityLogGroup:
+    Type: 'AWS::Logs::LogGroup'
+    Properties:
+      LogGroupName: '/aws/cloudtrail/security-monitoring-lab'
+      RetentionInDays: 7
+
+  # Role do IAM para que o CloudTrail consiga postar os logs no CloudWatch
+  CloudTrailRole:
+    Type: 'AWS::IAM::Role'
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: 'Allow'
+            Principal:
+              Service: '://amazonaws.com'
+            Action: 'sts:AssumeRole'
+      Policies:
+        - PolicyName: 'CloudTrailToCloudWatchDelivery'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: 'Allow'
+                Action:
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource: !GetAtt SecurityLogGroup.Arn
+
+  # 3. O CloudTrail em si (Configurado com dependência explícita da política)
+  SecurityTrail:
+    Type: 'AWS::CloudTrail::Trail'
+    DependsOn: BucketPolicy
+    Properties:
+      TrailName: 'security-audit-trail'
+      S3BucketName: !Ref CloudTrailBucket
+      CloudWatchLogsLogGroupArn: !GetAtt SecurityLogGroup.Arn
+      CloudWatchLogsRoleArn: !GetAtt CloudTrailRole.Arn
+      IsLogging: true
+      IncludeGlobalServiceEvents: true
+      IsMultiRegionTrail: false
+
+  # 4. Tópico de Notificação SNS
+  SecurityAlertTopic:
+    Type: 'AWS::SNS::Topic'
+    Properties:
+      TopicName: 'security-alerts-topic'
+      Subscription:
+        - Endpoint: !Ref EmailDeAlerta
+          Protocol: 'email'
+
+  # 5. Filtro de Métrica para identificar AccessDenied
+  AccessDeniedMetricFilter:
+    Type: 'AWS::Logs::MetricFilter'
+    Properties:
+      LogGroupName: !Ref SecurityLogGroup
+      FilterPattern: '{ ($.errorCode = "*UnauthorizedOperation") || ($.errorCode = "AccessDenied") }'
+      MetricTransformations:
+        - MetricValue: '1'
+          MetricName: 'AccessDeniedEvents'
+          MetricNamespace: 'CloudTrailSecurityMetrics'
+
+  # 6. Alarme do CloudWatch que dispara o SNS
+  SecurityCloudWatchAlarm:
+    Type: 'AWS::CloudWatch::Alarm'
+    Properties:
+      AlarmName: 'Alerta-Tentativa-Acesso-Negado'
+      AlarmDescription: 'Disparado quando ocorrem erros de AccessDenied na conta.'
+      MetricName: 'AccessDeniedEvents'
+      Namespace: 'CloudTrailSecurityMetrics'
+      Statistic: 'Sum'
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold'
+      AlarmActions:
+        - !Ref SecurityAlertTopic
